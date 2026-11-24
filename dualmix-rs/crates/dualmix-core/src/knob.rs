@@ -93,12 +93,12 @@ pub fn build_bindings(cfg: &KnobConfig) -> Vec<KnobBinding> {
 
     if cfg.enabled {
         let main = cfg.target;
-        if main != KnobTarget::Volume {
-            add(VK_VOLUME_UP, HotkeyModifiers::NONE, KnobAction::rotate(1, main), false);
-            add(VK_VOLUME_DOWN, HotkeyModifiers::NONE, KnobAction::rotate(-1, main), false);
-            add(VK_VOLUME_MUTE, HotkeyModifiers::NONE, KnobAction::press(main), true);
-        }
-        if cfg.ctrl_alternate && cfg.alternate() != KnobTarget::Volume {
+        // Always intercept the knob keys at system level (even in Master Volume mode) so DualMix's
+        // custom OSD, step, inversion and double-press logic always run instead of the Windows flyout.
+        add(VK_VOLUME_UP, HotkeyModifiers::NONE, KnobAction::rotate(1, main), false);
+        add(VK_VOLUME_DOWN, HotkeyModifiers::NONE, KnobAction::rotate(-1, main), false);
+        add(VK_VOLUME_MUTE, HotkeyModifiers::NONE, KnobAction::press(main), true);
+        if cfg.ctrl_alternate {
             add(VK_VOLUME_UP, HotkeyModifiers::CTRL, KnobAction::rotate(1, cfg.alternate()), false);
             add(VK_VOLUME_DOWN, HotkeyModifiers::CTRL, KnobAction::rotate(-1, cfg.alternate()), false);
         }
@@ -173,16 +173,19 @@ impl KnobState {
             }
             return (false, None);
         }
-        // Let registered system hotkeys handle what Windows owns.
-        if self.active_hotkey_ids.iter().any(|&(v, m)| v == vk && m == mods) {
-            return (false, None);
-        }
         if let Some(b) = self.bindings.iter().find(|b| b.vk == vk && b.mods == mods) {
-            if !self.swallowed_down.contains(&vk) {
+            let newly_pressed = if !self.swallowed_down.contains(&vk) {
                 self.swallowed_down.push(vk);
+                true
+            } else {
+                false
+            };
+            if b.no_repeat && !newly_pressed {
+                return (true, None);
             }
             return (true, Some(b.action));
         }
+        let _ = &self.active_hotkey_ids;
         (false, None)
     }
 }
@@ -205,11 +208,17 @@ mod tests {
         assert_eq!(act.unwrap().target, KnobTarget::Mix);
         assert!(state.handle_key(VK_VOLUME_UP, false, false, false, HotkeyModifiers::NONE).0);
 
-        // Switch to Volume: rotation/press left to Windows, Ctrl+turn drives Mix
+        // Switch to Volume: rotation/press still intercepted by DualMix (custom OSD), Ctrl+turn drives Mix
         s.knob_target = KnobTarget::Volume;
         state.update_config(KnobConfig::from_settings(&s));
-        let (swallow_vol, _) = state.handle_key(VK_VOLUME_UP, true, false, false, HotkeyModifiers::NONE);
-        assert!(!swallow_vol);
+        let (swallow_vol, act_vol) = state.handle_key(VK_VOLUME_UP, true, false, false, HotkeyModifiers::NONE);
+        assert!(swallow_vol);
+        assert_eq!(act_vol.unwrap().target, KnobTarget::Volume);
+        assert!(state.handle_key(VK_VOLUME_UP, false, false, false, HotkeyModifiers::NONE).0);
+        // No-repeat suppresses held-down press auto-repeat while still swallowing
+        assert_eq!(state.handle_key(VK_VOLUME_MUTE, true, false, false, HotkeyModifiers::NONE), (true, Some(KnobAction::press(KnobTarget::Volume))));
+        assert_eq!(state.handle_key(VK_VOLUME_MUTE, true, false, false, HotkeyModifiers::NONE), (true, None));
+        assert_eq!(state.handle_key(VK_VOLUME_MUTE, false, false, false, HotkeyModifiers::NONE), (true, None));
         assert!(state.bindings().iter().any(|b| {
             b.vk == VK_VOLUME_UP
                 && b.mods == HotkeyModifiers::CTRL

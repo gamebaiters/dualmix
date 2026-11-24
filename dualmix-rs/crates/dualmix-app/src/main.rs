@@ -46,13 +46,13 @@ mod app {
     use serde_json::Value;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, WaitForMultipleObjects};
+    use windows::Win32::System::Threading::WaitForMultipleObjects;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, MSG, PostMessageW, PostQuitMessage,
         RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
         WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::{HSTRING, PCWSTR, w};
+    use windows::core::{PCWSTR, w};
 
     use crate::controller::{Controller, HostAction, Inbox, WM_APP_WAKE};
     use crate::ui::{self, UiCache};
@@ -64,6 +64,7 @@ mod app {
     const TIMER_LIVE: usize = 2;
     const TIMER_RETRY: usize = 3;
     const SUPERVISOR_MUTEX: &str = "Local\\DualMix.Supervisor.7f3c2a";
+    const EXIT_RELAUNCH_TASK: i32 = 42;
 
     fn flag(args: &[String], f: &str) -> bool {
         args.iter().any(|a| a.eq_ignore_ascii_case(f))
@@ -104,9 +105,25 @@ mod app {
         loc::initialize(settings.language, lang_override.as_deref());
 
         if flag(args, "--setup") {
+            if flag(args, "--elevate-autostart") {
+                let elevated = crate::system_integration::is_elevated();
+                if elevated {
+                    crate::system_integration::autostart_set(true);
+                }
+                if let Some(p) = value(args, "--setup") {
+                    let ok = elevated && crate::system_integration::task_is_highest();
+                    let r = dualmix_audio::driver_setup::SetupResult { ok, ..Default::default() };
+                    let _ = std::fs::write(p, serde_json::to_string(&r).unwrap_or_default());
+                }
+                return if elevated { 0 } else { 1 };
+            }
             // Elevated helper (driver installation / audio service repair): no UI, no single-instance lock.
             let _com = dualmix_audio::com::ComGuard::mta();
-            return dualmix_audio::driver_setup::run_elevated(args);
+            let rc = dualmix_audio::driver_setup::run_elevated(args);
+            if rc == 0 && settings.start_with_windows && crate::system_integration::is_elevated() {
+                crate::system_integration::autostart_set(true);
+            }
+            return rc;
         }
         if flag(args, "--diag") {
             attach_console();
@@ -128,6 +145,22 @@ mod app {
         if !flag(args, "--child") && !flag(args, "--native") {
             if dualmix_ui::is_app_running() {
                 if !tray {
+                    dualmix_ui::signal_show_existing();
+                }
+                return 0;
+            }
+            // If an elevated autostart task exists for this exe, start through it silently (no UAC prompt)
+            // so WH_KEYBOARD_LL and custom OSD work above elevated games/programs too.
+            if !crate::system_integration::is_elevated()
+                && crate::system_integration::task_is_highest()
+                && crate::system_integration::autostart_is_current()
+                && crate::system_integration::launch_via_task()
+            {
+                if !tray {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while !dualmix_ui::is_app_running() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     dualmix_ui::signal_show_existing();
                 }
                 return 0;
@@ -155,8 +188,7 @@ mod app {
     /// Keeps DualMix running like a service manager: restarts the child after an abnormal end (max 5 in 10 min).
     fn run_supervisor(args: &[String]) -> i32 {
         let tray = flag(args, "--tray");
-        let name = HSTRING::from(SUPERVISOR_MUTEX);
-        let mutex = unsafe { CreateMutexW(None, true, &name) };
+        let mutex = dualmix_ui::create_shared_mutex(SUPERVISOR_MUTEX, true);
         let first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
         if !first || dualmix_ui::is_app_running() {
             if !tray {
@@ -186,8 +218,8 @@ mod app {
                     break 1;
                 }
             };
-            if code == 0 {
-                break 0; // closed on purpose
+            if code == 0 || code == EXIT_RELAUNCH_TASK {
+                break code; // closed on purpose or handing off to elevated task
             }
             let now = Instant::now();
             restarts.push_back(now);
@@ -205,6 +237,16 @@ mod app {
             unsafe {
                 let _ = CloseHandle(m);
             }
+        }
+        if code == EXIT_RELAUNCH_TASK {
+            if crate::system_integration::launch_via_task() {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !dualmix_ui::is_app_running() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                dualmix_ui::signal_show_existing();
+            }
+            return 0;
         }
         code
     }
@@ -224,6 +266,7 @@ mod app {
         last_wiz_state: String,
         tooltip: String,
         exiting: bool,
+        relaunch_elevated: bool,
         dark: bool,
         update_next: Instant,
         update_startup: bool,
@@ -390,6 +433,10 @@ mod app {
                     self.push_state(true);
                 }
                 HostAction::ThemeChanged => self.apply_theme(),
+                HostAction::RelaunchElevated => {
+                    self.relaunch_elevated = true;
+                    self.exit();
+                }
                 HostAction::Exit => self.exit(),
             }
         }
@@ -744,8 +791,7 @@ mod app {
     }
 
     fn run_app(args: &[String], settings: dualmix_core::settings::Settings) -> i32 {
-        let name = HSTRING::from(dualmix_ui::INSTANCE_MUTEX);
-        let mutex = unsafe { CreateMutexW(None, true, &name) };
+        let mutex = dualmix_ui::create_shared_mutex(dualmix_ui::INSTANCE_MUTEX, true);
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS || mutex.is_err() {
             if !flag(args, "--tray") {
                 dualmix_ui::signal_show_existing();
@@ -801,6 +847,7 @@ mod app {
             last_main_state: String::new(),
             last_wiz_state: String::new(),
             exiting: false,
+            relaunch_elevated: false,
             dark,
             update_next: Instant::now() + Duration::from_secs(60),
             update_startup: true,
@@ -810,8 +857,8 @@ mod app {
         HOST.with(|h| *h.borrow_mut() = Some(host));
 
         // Show / Exit requests from other processes (auto-reset events, like the C# EventWaitHandles).
-        let show_ev = unsafe { CreateEventW(None, false, false, &HSTRING::from(dualmix_ui::SHOW_EVENT)).unwrap_or_default() };
-        let exit_ev = unsafe { CreateEventW(None, false, false, &HSTRING::from(dualmix_ui::EXIT_EVENT)).unwrap_or_default() };
+        let show_ev = dualmix_ui::create_shared_event(dualmix_ui::SHOW_EVENT).unwrap_or_default();
+        let exit_ev = dualmix_ui::create_shared_event(dualmix_ui::EXIT_EVENT).unwrap_or_default();
         let (sh, eh, hw) = (show_ev.0 as isize, exit_ev.0 as isize, hwnd.0 as isize);
         std::thread::Builder::new()
             .name("DualMix.Ipc".into())
@@ -852,7 +899,7 @@ mod app {
                 DispatchMessageW(&msg);
             }
         }
-        HOST.with(|h| h.borrow_mut().take());
+        let relaunch = HOST.with(|h| h.borrow_mut().take().is_some_and(|host| host.relaunch_elevated));
         TRAY.with(|t| t.borrow_mut().take());
         unsafe {
             let _ = CloseHandle(show_ev);
@@ -862,6 +909,18 @@ mod app {
             }
         }
         log::info("DualMix exited");
+        if relaunch {
+            if flag(args, "--child") {
+                return EXIT_RELAUNCH_TASK;
+            }
+            if crate::system_integration::launch_via_task() {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !dualmix_ui::is_app_running() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                dualmix_ui::signal_show_existing();
+            }
+        }
         0
     }
 

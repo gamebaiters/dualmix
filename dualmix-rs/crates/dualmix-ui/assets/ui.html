@@ -564,6 +564,12 @@ function pageKnob() {
       ${V.exKeys ? `<div class="expander-body" style="display:flex;flex-direction:column;gap:8px">${keyBtn('Game', T('Knob.MoveGame'))}${keyBtn('Chat', T('Knob.MoveChat'))}${keyBtn('Reset', T('Knob.MixCenter'))}</div>` : ''}`)}
     <div class="section-header">${esc(T('Knob.TestHeader'))}</div>
     ${card(`<div class="mono" id="lastKey">${esc(k.lastKey || T('Knob.TestDefault'))}</div><div class="card-desc" style="margin-top:8px">${esc(k.keyboardStatus)}</div>`)}
+    ${optRow(
+      T('Knob.AdminTitle'),
+      k.elevated ? T('Knob.AdminOk') : T('Knob.AdminMissing'),
+      k.elevated ? `<span class="chip"><span class="dot dot-success"></span>${esc(T('Knob.AdminActive'))}</span>` : `<button class="btn" ${k.elevateBusy?'disabled':''} onclick="send({cmd:'elevateInput'})">${esc(k.elevateBusy ? T('Knob.AdminEnabling') : T('Knob.AdminEnableBtn'))}</button>`,
+      k.elevated ? 'success' : 'repair'
+    )}
   </div>`;
 }
 function toggleCycle(v, on) {

@@ -115,6 +115,12 @@ function Stop-DualMix {
 function Start-DualMix([string]$hostExe, [bool]$isNative, [bool]$hidden) {
     if ($isNative) {
         $exe = Join-Path $dest 'DualMix.exe'
+        $task = Get-ScheduledTask -TaskName 'DualMix' -ErrorAction SilentlyContinue
+        if ($task -and $task.Principal.RunLevel -eq 'Highest' -and $task.Actions[0].Execute -eq $exe) {
+            if ($hidden) { Start-Process $exe -ArgumentList '--tray' -WorkingDirectory $dest }
+            else { Start-Process $exe -WorkingDirectory $dest }
+            return
+        }
         $args = @('--supervise')
         if ($hidden) { $args += '--tray' }
         Start-Process $exe -ArgumentList $args -WorkingDirectory $dest

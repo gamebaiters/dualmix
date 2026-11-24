@@ -1,15 +1,19 @@
 //! Windows integration helpers: Task Scheduler elevated autostart and Windows Communications ducking preference.
 
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
 use dualmix_core::log;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
     RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
     RegSetValueExW,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::w;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -17,6 +21,51 @@ const TASK_NAME: &str = "DualMix";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const DUCKING_KEY: &str = r"Software\Microsoft\Multimedia\Audio";
 const DUCKING_VAL: &str = "UserDuckingPreference";
+
+/// True when the current process runs with an elevated (Administrator) token.
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(tok);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+fn query_task_xml() -> Option<String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+pub fn task_is_highest() -> bool {
+    query_task_xml().is_some_and(|xml| {
+        xml.contains("<RunLevel>HighestAvailable</RunLevel>") && !xml.contains("<Enabled>false</Enabled>")
+    })
+}
+
+pub fn launch_via_task() -> bool {
+    run_schtasks(&["/Run", "/TN", TASK_NAME]).is_ok()
+}
 
 #[allow(dead_code)]
 pub fn autostart_is_enabled() -> bool {
@@ -27,35 +76,36 @@ pub fn autostart_is_enabled() -> bool {
     false
 }
 
-/// True when the scheduled task exists, is enabled, and points to the current executable with `--supervise --tray`.
+/// True when the scheduled task exists, is enabled, and points to the current executable with `--supervise --tray`
+/// (and has `HighestAvailable` whenever we are currently elevated).
 pub fn autostart_is_current() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let out = match Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK_NAME, "/XML"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return false,
+    let Some(xml) = query_task_xml() else {
+        return false;
     };
-    let xml = String::from_utf8_lossy(&out.stdout);
     let exe_str = exe.to_string_lossy();
     let exe_esc = escape_xml(&exe_str);
     let has_exe = xml.to_ascii_lowercase().contains(&exe_str.to_ascii_lowercase())
         || xml.to_ascii_lowercase().contains(&exe_esc.to_ascii_lowercase());
     let has_args = xml.contains("--supervise --tray");
     let disabled = xml.contains("<Enabled>false</Enabled>");
-    has_exe && has_args && !disabled
+    let highest_ok = !is_elevated() || xml.contains("<RunLevel>HighestAvailable</RunLevel>");
+    has_exe && has_args && !disabled && highest_ok
 }
 
 pub fn autostart_set(enabled: bool) {
     remove_legacy_run_key();
     if enabled {
         let Ok(exe) = std::env::current_exe() else { return };
+        let elevated = is_elevated();
+        // Never downgrade an existing HighestAvailable task to LeastPrivilege from a non-elevated run.
+        if !elevated && task_is_highest() && autostart_is_current() {
+            return;
+        }
         let Some(user) = current_user_id() else { return };
-        let xml = build_task_xml(&user, &exe);
+        let xml = build_task_xml(&user, &exe, elevated);
         let tmp = std::env::temp_dir().join(format!("dualmix-task-{}.xml", std::process::id()));
         if std::fs::write(&tmp, encode_utf16_le_bom(&xml)).is_err() {
             return;
@@ -66,7 +116,7 @@ pub fn autostart_set(enabled: bool) {
         if let Err(e) = res {
             log::warn(format!("Failed to register autostart task: {e}"));
         } else {
-            log::info("Autostart scheduled task registered");
+            log::info(format!("Autostart scheduled task registered (highest={elevated})"));
         }
     } else {
         let _ = run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
@@ -100,10 +150,11 @@ fn encode_utf16_le_bom(s: &str) -> Vec<u8> {
     bytes
 }
 
-fn build_task_xml(user: &str, exe: &Path) -> String {
+fn build_task_xml(user: &str, exe: &Path, highest: bool) -> String {
     let exe_esc = escape_xml(&exe.to_string_lossy());
     let work_esc = escape_xml(&exe.parent().unwrap_or(Path::new(".")).to_string_lossy());
     let user_esc = escape_xml(user);
+    let run_level = if highest { "HighestAvailable" } else { "LeastPrivilege" };
     // Use --supervise --tray so the audio engine starts minimized and self-restarts on unexpected crash.
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -112,7 +163,7 @@ fn build_task_xml(user: &str, exe: &Path) -> String {
     <Principal id="Author">
       <UserId>{user_esc}</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>{run_level}</RunLevel>
     </Principal>
   </Principals>
   <Triggers>

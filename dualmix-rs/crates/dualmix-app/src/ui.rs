@@ -98,7 +98,7 @@ pub fn live_json(c: &Controller) -> String {
 
 fn describe(c: &Controller) -> Value {
     let s = &c.settings;
-    let mut inv = s.knob_invert;
+    let inv = s.knob_invert;
     let (mut l, mut r, p, n) = match s.knob_target {
         KnobTarget::Mix => (
             loc::get("Knob.Describe.MixL"),
@@ -107,7 +107,6 @@ fn describe(c: &Controller) -> Value {
             loc::get("Knob.Describe.MixNote"),
         ),
         KnobTarget::Volume => {
-            inv = false; // the rotation is handled by Windows itself
             (loc::get("Knob.Describe.VolL"), loc::get("Knob.Describe.VolR"), loc::get("Knob.Describe.VolPress"), loc::get("Knob.Describe.VolNote"))
         }
         KnobTarget::Game => (loc::get("Knob.Describe.GameL"), loc::get("Knob.Describe.GameR"), loc::get("Knob.Describe.GamePress"), loc::get("Knob.Describe.MixNote")),
@@ -235,6 +234,7 @@ pub fn state_json(c: &Controller, cache: &mut UiCache, wizard: bool) -> String {
             "keyChat": key_label(s.key_mix_chat, CaptureTarget::KeyChat),
             "keyReset": key_label(s.key_mix_reset, CaptureTarget::KeyReset),
             "describe": describe(c), "keyboardStatus": c.keyboard_status(), "lastKey": c.last_key_seen,
+            "elevated": crate::system_integration::is_elevated(), "elevateBusy": c.elevate_busy,
         },
         "audio": {
             "outputs": outputs, "outputSel": output_sel, "useVirtual": virtual_mode, "cables": c.virtual_cables,
@@ -390,6 +390,7 @@ pub fn command(c: &mut Controller, v: &Value) {
         }),
         "cancelCapture" => c.cancel_capture(),
         "resetHotkey" => c.reset_hotkey(),
+        "elevateInput" => c.run_elevate_input(),
         // ---- Audio
         "setOutput" => {
             let id = st(v, "value");

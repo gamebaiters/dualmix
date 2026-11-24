@@ -5,7 +5,9 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dualmix_core::log;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -27,12 +29,15 @@ use windows::Win32::Graphics::GdiPlus::{
     WrapModeTileFlipXY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST,
-    KillTimer, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_DISPLAYCHANGE, WM_NCCREATE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDPREV, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, KillTimer, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WM_DISPLAYCHANGE, WM_NCCREATE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -65,6 +70,10 @@ const FORCE_HIDE_MS: u32 = VISIBLE_MS + FADE_OUT_MS + 400;
 const TIMER_HOLD: usize = 1;
 const TIMER_ANIM: usize = 2;
 const TIMER_FORCE_HIDE: usize = 3;
+
+const WM_OSD_SHOW: u32 = 0x8030;
+const WM_OSD_HIDE: u32 = 0x8031;
+const WM_OSD_QUIT: u32 = 0x8032;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnimPhase {
@@ -194,6 +203,46 @@ impl OsdState {
         }
     }
 
+    unsafe fn show_on_thread(&mut self, info: &OsdInfo, dark: bool) {
+        unsafe {
+            let (x, y, w_px, h_px, scale) = active_monitor_rect();
+
+            let start_alpha = if self.visible { self.alpha.max(0.25) } else { 0.25 };
+            self.last_dark = Some(dark);
+            self.last_info = Some(info.clone());
+
+            self.paint_and_commit(info, dark, scale, (start_alpha * 255.0).round() as u8);
+
+            // Re-assert top of the HWND_TOPMOST band without stealing focus when newly shown or covered by another topmost window.
+            let covered = !self.visible || GetWindow(self.hwnd, GW_HWNDPREV).is_ok_and(|prev| !prev.is_invalid());
+            if covered {
+                let _ = SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW);
+            }
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            self.visible = true;
+
+            let _ = KillTimer(self.hwnd, TIMER_HOLD);
+            let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            let _ = KillTimer(self.hwnd, TIMER_FORCE_HIDE);
+
+            if start_alpha < 0.99 {
+                self.phase = AnimPhase::FadingIn;
+                self.anim_start = std::time::Instant::now();
+                self.anim_from = start_alpha;
+                self.anim_to = 1.0;
+                self.anim_dur_ms = FADE_IN_MS;
+                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            } else {
+                self.phase = AnimPhase::Visible;
+                self.alpha = 1.0;
+                self.update_alpha_only(255);
+            }
+
+            SetTimer(self.hwnd, TIMER_HOLD, VISIBLE_MS, None);
+            SetTimer(self.hwnd, TIMER_FORCE_HIDE, FORCE_HIDE_MS, None);
+        }
+    }
+
     unsafe fn hide_now(&mut self) {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HOLD);
@@ -210,119 +259,126 @@ impl OsdState {
 }
 
 pub struct OsdWindow {
-    hwnd: HWND,
+    hwnd: isize,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 impl OsdWindow {
     pub fn create() -> Option<Self> {
-        unsafe {
-            let hinst = HINSTANCE(GetModuleHandleW(None).ok()?.0);
-            if !CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-                let wc = WNDCLASSEXW {
-                    cbSize: size_of::<WNDCLASSEXW>() as u32,
-                    lpfnWndProc: Some(osd_wnd_proc),
-                    hInstance: hinst,
-                    lpszClassName: w!("DualMix.OsdWindow"),
-                    ..Default::default()
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<isize>>(1);
+        let handle = std::thread::Builder::new()
+            .name("DualMix.Osd".into())
+            .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                let Ok(hmod) = GetModuleHandleW(None) else {
+                    let _ = tx.send(None);
+                    return;
                 };
-                RegisterClassExW(&wc);
-            }
+                let hinst = HINSTANCE(hmod.0);
+                if !CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+                    let wc = WNDCLASSEXW {
+                        cbSize: size_of::<WNDCLASSEXW>() as u32,
+                        lpfnWndProc: Some(osd_wnd_proc),
+                        hInstance: hinst,
+                        lpszClassName: w!("DualMix.OsdWindow"),
+                        ..Default::default()
+                    };
+                    RegisterClassExW(&wc);
+                }
 
-            let mut token = 0usize;
-            let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
-            let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+                let mut token = 0usize;
+                let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+                let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
 
-            let hdc_screen = windows::Win32::Graphics::Gdi::GetDC(None);
-            let hdc_mem = CreateCompatibleDC(hdc_screen);
-            let state = Box::new(OsdState {
-                hwnd: HWND::default(),
-                gdip_token: token,
-                hdc_screen,
-                hdc_mem,
-                hbmp: HBITMAP::default(),
-                dib_bits: std::ptr::null_mut(),
-                bmp_w: 0,
-                bmp_h: 0,
-                phase: AnimPhase::Idle,
-                alpha: 0.0,
-                anim_start: std::time::Instant::now(),
-                anim_from: 0.0,
-                anim_to: 0.0,
-                anim_dur_ms: 0,
-                last_dark: None,
-                last_info: None,
-                visible: false,
-            });
-            let ptr = Box::into_raw(state);
+                let hdc_screen = windows::Win32::Graphics::Gdi::GetDC(None);
+                let hdc_mem = CreateCompatibleDC(hdc_screen);
+                let mut state = Box::new(OsdState {
+                    hwnd: HWND::default(),
+                    gdip_token: token,
+                    hdc_screen,
+                    hdc_mem,
+                    hbmp: HBITMAP::default(),
+                    dib_bits: std::ptr::null_mut(),
+                    bmp_w: 0,
+                    bmp_h: 0,
+                    phase: AnimPhase::Idle,
+                    alpha: 0.0,
+                    anim_start: std::time::Instant::now(),
+                    anim_from: 0.0,
+                    anim_to: 0.0,
+                    anim_dur_ms: 0,
+                    last_dark: None,
+                    last_info: None,
+                    visible: false,
+                });
+                let ptr = (&mut *state) as *mut OsdState;
 
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
-                w!("DualMix.OsdWindow"),
-                w!("DualMix OSD"),
-                WS_POPUP,
-                0,
-                0,
-                320,
-                74,
-                None,
-                None,
-                hinst,
-                Some(ptr as *const c_void),
-            )
+                let Ok(hwnd) = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
+                    w!("DualMix.OsdWindow"),
+                    w!("DualMix OSD"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    74,
+                    None,
+                    None,
+                    hinst,
+                    Some(ptr as *const c_void),
+                ) else {
+                    let _ = DeleteDC(state.hdc_mem);
+                    let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, state.hdc_screen);
+                    if state.gdip_token != 0 {
+                        GdiplusShutdown(state.gdip_token);
+                    }
+                    let _ = tx.send(None);
+                    return;
+                };
+
+                state.hwnd = hwnd;
+                let _ = tx.send(Some(hwnd.0 as isize));
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if !state.hbmp.is_invalid() {
+                    let _ = DeleteObject(state.hbmp);
+                }
+                let _ = DeleteDC(state.hdc_mem);
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, state.hdc_screen);
+                if state.gdip_token != 0 {
+                    GdiplusShutdown(state.gdip_token);
+                }
+            })
             .ok()?;
 
-            (*ptr).hwnd = hwnd;
-            Some(Self { hwnd })
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Some(hwnd)) => Some(Self { hwnd, join: Mutex::new(Some(handle)) }),
+            _ => {
+                let _ = handle.join();
+                None
+            }
         }
     }
 
     pub fn show(&self, info: &OsdInfo, dark: bool) {
+        let payload = Box::into_raw(Box::new((info.clone(), dark)));
         unsafe {
-            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut OsdState;
-            if ptr.is_null() {
-                return;
+            if PostMessageW(HWND(self.hwnd as *mut _), WM_OSD_SHOW, WPARAM(0), LPARAM(payload as isize)).is_err() {
+                drop(Box::from_raw(payload));
             }
-            let st = &mut *ptr;
-            let (x, y, w_px, h_px, scale) = active_monitor_rect();
-
-            let start_alpha = if st.visible { st.alpha } else { 0.0 };
-            st.last_dark = Some(dark);
-            st.last_info = Some(info.clone());
-
-            st.paint_and_commit(info, dark, scale, (start_alpha * 255.0).round() as u8);
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            st.visible = true;
-
-            let _ = KillTimer(self.hwnd, TIMER_HOLD);
-            let _ = KillTimer(self.hwnd, TIMER_ANIM);
-            let _ = KillTimer(self.hwnd, TIMER_FORCE_HIDE);
-
-            if start_alpha < 0.99 {
-                st.phase = AnimPhase::FadingIn;
-                st.anim_start = std::time::Instant::now();
-                st.anim_from = start_alpha;
-                st.anim_to = 1.0;
-                st.anim_dur_ms = FADE_IN_MS;
-                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
-            } else {
-                st.phase = AnimPhase::Visible;
-                st.alpha = 1.0;
-                st.update_alpha_only(255);
-            }
-
-            SetTimer(self.hwnd, TIMER_HOLD, VISIBLE_MS, None);
-            SetTimer(self.hwnd, TIMER_FORCE_HIDE, FORCE_HIDE_MS, None);
         }
     }
 
     pub fn hide_now(&self) {
         unsafe {
-            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut OsdState;
-            if !ptr.is_null() {
-                (*ptr).hide_now();
-            }
+            let _ = PostMessageW(HWND(self.hwnd as *mut _), WM_OSD_HIDE, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -330,19 +386,10 @@ impl OsdWindow {
 impl Drop for OsdWindow {
     fn drop(&mut self) {
         unsafe {
-            let ptr = GetWindowLongPtrW(self.hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *mut OsdState;
-            let _ = DestroyWindow(self.hwnd);
-            if !ptr.is_null() {
-                let st = Box::from_raw(ptr);
-                if !st.hbmp.is_invalid() {
-                    let _ = DeleteObject(st.hbmp);
-                }
-                let _ = DeleteDC(st.hdc_mem);
-                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, st.hdc_screen);
-                if st.gdip_token != 0 {
-                    GdiplusShutdown(st.gdip_token);
-                }
-            }
+            let _ = PostMessageW(HWND(self.hwnd as *mut _), WM_OSD_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(j) = self.join.lock().ok().and_then(|mut g| g.take()) {
+            let _ = j.join();
         }
     }
 }
@@ -360,6 +407,23 @@ unsafe extern "system" fn osd_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         let st = &mut *ptr;
         match msg {
+            WM_OSD_SHOW => {
+                if lparam.0 != 0 {
+                    let payload = Box::from_raw(lparam.0 as *mut (OsdInfo, bool));
+                    st.show_on_thread(&payload.0, payload.1);
+                }
+                LRESULT(0)
+            }
+            WM_OSD_HIDE => {
+                st.hide_now();
+                LRESULT(0)
+            }
+            WM_OSD_QUIT => {
+                st.hide_now();
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
             WM_DISPLAYCHANGE => {
                 log::info("Display settings changed: hiding OSD");
                 st.hide_now();
@@ -415,9 +479,16 @@ unsafe fn active_monitor_rect() -> (i32, i32, i32, i32, f32) {
             if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() && dpi_x > 0 {
                 scale = dpi_x as f32 / 96.0;
             }
-            let area: RECT = mi.rcWork;
-            let w_px = (LOGICAL_W * scale).round() as i32;
-            let h_px = (LOGICAL_H * scale).round() as i32;
+            let mut fg_rect = RECT::default();
+            let fg_fullscreen = !fg.is_invalid()
+                && GetWindowRect(fg, &mut fg_rect).is_ok()
+                && fg_rect.left <= mi.rcMonitor.left
+                && fg_rect.top <= mi.rcMonitor.top
+                && fg_rect.right >= mi.rcMonitor.right
+                && fg_rect.bottom >= mi.rcMonitor.bottom;
+            let area: RECT = if fg_fullscreen { mi.rcMonitor } else { mi.rcWork };
+            let w_px = (LOGICAL_W * scale).round().max(1.0) as i32;
+            let h_px = (LOGICAL_H * scale).round().max(1.0) as i32;
             let x = area.left + (area.right - area.left - w_px) / 2;
             let y = area.bottom - h_px - (56.0 * scale).round() as i32;
             return (x, y, w_px, h_px, scale);

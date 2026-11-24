@@ -238,13 +238,14 @@ pub fn run(quick: bool, stress: bool) -> DiagReport {
         if !swallowed || n == 0 {
             return Err("KnobController did not dispatch VK_VOLUME_UP in Mix mode".into());
         }
-        // Volume mode leaves VK_VOLUME_UP to Windows
+        // Volume mode also intercepts at system level so custom OSD & double-press always work
         s.knob_target = KnobTarget::Volume;
         kc.update_config(KnobConfig::from_settings(&s));
-        if kc.handle_key(dualmix_core::knob::VK_VOLUME_UP, true, false) {
-            return Err("KnobController unexpectedly swallowed VK_VOLUME_UP in Volume mode".into());
+        if !kc.handle_key(dualmix_core::knob::VK_VOLUME_UP, true, false) {
+            return Err("KnobController did not intercept VK_VOLUME_UP in Volume mode".into());
         }
-        Ok(format!("Mix intercepted ({n} action), Volume passthrough=OK"))
+        let _ = kc.handle_key(dualmix_core::knob::VK_VOLUME_UP, false, false);
+        Ok(format!("Mix & Volume both intercepted ({n}+ actions)"))
     })());
 
     // 10. Logging & Diag Output

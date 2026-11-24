@@ -673,6 +673,27 @@ impl DefaultsSnapshot {
 /// Runs DualMix elevated (UAC prompt) to install the driver and/or repair the audio service. Blocking: call it
 /// from a worker thread.
 pub fn run_elevated_blocking(exe: &Path, install: bool, repair: bool, pack: Option<&Path>) -> SetupResult {
+    let mut extra = Vec::new();
+    if install {
+        extra.push("--install".to_string());
+    }
+    if repair {
+        extra.push("--repair".to_string());
+    }
+    if let Some(p) = pack {
+        extra.push(format!("--pack \"{}\"", p.display()));
+    }
+    log::info(format!("Elevated setup requested (install={install}, repair={repair}, pack={})", pack.map(|p| p.display().to_string()).unwrap_or("-".into())));
+    run_elevated_args_blocking(exe, &extra)
+}
+
+/// Runs DualMix elevated (UAC prompt) once to register the `HighestAvailable` autostart task.
+pub fn run_elevated_autostart_blocking(exe: &Path) -> SetupResult {
+    log::info("Elevated autostart registration requested");
+    run_elevated_args_blocking(exe, &["--elevate-autostart".to_string()])
+}
+
+fn run_elevated_args_blocking(exe: &Path, extra_args: &[String]) -> SetupResult {
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -681,16 +702,10 @@ pub fn run_elevated_blocking(exe: &Path, install: bool, repair: bool, pack: Opti
 
     let result_file = std::env::temp_dir().join(format!("dualmix-setup-{:x}.json", crate::router::tick_ms() as u64 ^ (std::process::id() as u64) << 24));
     let mut args = format!("--setup \"{}\"", result_file.display());
-    if install {
-        args.push_str(" --install");
+    for a in extra_args {
+        args.push(' ');
+        args.push_str(a);
     }
-    if repair {
-        args.push_str(" --repair");
-    }
-    if let Some(p) = pack {
-        args.push_str(&format!(" --pack \"{}\"", p.display()));
-    }
-    log::info(format!("Elevated setup requested (install={install}, repair={repair}, pack={})", pack.map(|p| p.display().to_string()).unwrap_or("-".into())));
     let (verb, file, params) = (HSTRING::from("runas"), HSTRING::from(exe.as_os_str()), HSTRING::from(args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

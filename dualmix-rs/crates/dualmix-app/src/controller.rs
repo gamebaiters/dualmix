@@ -52,6 +52,7 @@ pub enum Ev {
     HotkeysApplied,
     Captured { target: CaptureTarget, vk: i32, mods: HotkeyModifiers },
     SetupDone(SetupResult),
+    ElevateDone(bool),
     UpdaterChanged,
     DiagDone(Option<bool>),
 }
@@ -131,6 +132,7 @@ pub enum HostAction {
     CloseWizard,
     LanguageChanged,
     ThemeChanged,
+    RelaunchElevated,
     Exit,
 }
 
@@ -140,6 +142,7 @@ enum UndoPress {
     OutputMute,
     GameMute,
     ChatMute,
+    None,
 }
 
 /// Result of the last driver setup, shown on the Audio page (C# `SetupInfo` InfoBar).
@@ -193,6 +196,7 @@ pub struct Controller {
     pub needs_driver: bool,
     pub needs_repair: bool,
     pub setup_busy: bool,
+    pub elevate_busy: bool,
     output_name: Option<String>,
     output_format: Option<format::AudioFormat>,
     underruns_seen: i64,
@@ -203,6 +207,8 @@ pub struct Controller {
     known_level: f64,
     known_muted: bool,
     last_mute_toggle_at: i64,
+    ignore_front_until: i64,
+    knob_logged: usize,
     // ui
     pub actions: Vec<HostAction>,
     pub state_dirty: bool,
@@ -337,6 +343,7 @@ impl Controller {
             needs_driver: false,
             needs_repair: false,
             setup_busy: false,
+            elevate_busy: false,
             output_name: None,
             output_format: None,
             underruns_seen: 0,
@@ -347,6 +354,8 @@ impl Controller {
             known_level: -1.0,
             known_muted: false,
             last_mute_toggle_at: 0,
+            ignore_front_until: 0,
+            knob_logged: 0,
             actions: Vec::new(),
             state_dirty: true,
             apps_dirty: true,
@@ -464,6 +473,16 @@ impl Controller {
                 }
                 Ev::Captured { target, vk, mods } => self.on_captured(target, vk, mods),
                 Ev::SetupDone(r) => self.on_setup_done(r),
+                Ev::ElevateDone(ok) => {
+                    self.elevate_busy = false;
+                    self.state_dirty = true;
+                    if ok {
+                        self.settings.start_with_windows = true;
+                        self.autostart_enabled = true;
+                        self.save_now();
+                        self.actions.push(HostAction::RelaunchElevated);
+                    }
+                }
                 Ev::UpdaterChanged => {
                     self.state_dirty = true;
                 }
@@ -611,6 +630,7 @@ impl Controller {
         if !self.output_volume.is_available() {
             return;
         }
+        self.ignore_front_until = now_ms() + 300;
         if self.master_proxy.is_available() {
             self.master_proxy.set_level(self.output_volume.level());
             self.master_proxy.set_muted(self.output_volume.muted());
@@ -627,6 +647,13 @@ impl Controller {
         }
         let level = self.front_level();
         let muted = self.front_muted();
+        let tick = now_ms();
+        if tick < self.ignore_front_until {
+            self.known_level = level;
+            self.known_muted = muted;
+            self.state_dirty = true;
+            return;
+        }
         if self.known_level < 0.0 {
             self.known_level = self.output_volume.level();
             self.known_muted = self.output_volume.muted();
@@ -638,7 +665,6 @@ impl Controller {
         if !mute_toggled && !level_moved {
             return;
         }
-        let tick = now_ms();
         let mouse = KeyboardHook::is_down(0x01); // a volume slider is being dragged
         let ctrl = KeyboardHook::is_down(0x11);
         let s = &self.settings;
@@ -659,8 +685,7 @@ impl Controller {
                     self.on_knob_press(f);
                     return;
                 }
-                // Function "Volume": the press is the normal Windows mute. Two in a row switch function instead,
-                // and the sound is left unmuted, as it was before the first press.
+                // Fallback if a press reached Windows directly: two in a row switch function without leaving output muted.
                 if s.knob_double_press_cycles {
                     if tick - self.last_mute_toggle_at <= 600 {
                         self.last_mute_toggle_at = 0;
@@ -725,6 +750,7 @@ impl Controller {
     }
 
     pub fn set_output_volume_percent(&mut self, value: f64) {
+        self.ignore_front_until = now_ms() + 300;
         self.output_volume.set_level(value / 100.0);
         if value > 0.0 && self.output_volume.muted() {
             self.output_volume.set_muted(false);
@@ -738,6 +764,7 @@ impl Controller {
     }
 
     pub fn set_output_muted(&mut self, v: bool) {
+        self.ignore_front_until = now_ms() + 300;
         self.output_volume.set_muted(v);
         self.mirror_output_to_windows();
         self.state_dirty = true;
@@ -1009,6 +1036,10 @@ impl Controller {
     }
 
     fn on_knob_action(&mut self, a: KnobAction) {
+        if self.knob_logged < 12 {
+            self.knob_logged += 1;
+            log::info(format!("Knob event: {:?} dir={} target={:?}", a.kind, a.direction, a.target));
+        }
         let step = self.settings.knob_step;
         match a.kind {
             KnobActionKind::Rotate => {
@@ -1036,7 +1067,7 @@ impl Controller {
     /// second press right after it means "double press": the first one is taken back and the knob switches function.
     fn on_knob_press(&mut self, target: KnobTarget) {
         let now = now_ms();
-        if self.settings.knob_double_press_cycles && self.undo_press.is_some() && now - self.last_press_at <= 450 {
+        if self.settings.knob_double_press_cycles && self.undo_press.is_some() && now - self.last_press_at <= 600 {
             let undo = self.undo_press.take();
             self.last_press_at = 0;
             match undo {
@@ -1047,7 +1078,7 @@ impl Controller {
                 }
                 Some(UndoPress::GameMute) => self.set_game_muted(!self.settings.game_muted),
                 Some(UndoPress::ChatMute) => self.set_chat_muted(!self.settings.chat_muted),
-                None => {}
+                Some(UndoPress::None) | None => {}
             }
             self.cycle_knob_target();
             return;
@@ -1061,7 +1092,7 @@ impl Controller {
             }
             KnobTarget::Mix | KnobTarget::Volume => {
                 if !self.output_volume.is_available() {
-                    self.undo_press = None;
+                    self.undo_press = Some(UndoPress::None);
                     return;
                 }
                 let m = !self.output_muted();
@@ -1104,11 +1135,12 @@ impl Controller {
         }
     }
 
-    /// Master volume from DualMix itself (the function "Volume" normally leaves the keys to Windows).
+    /// Master volume from DualMix itself.
     fn adjust_output_volume(&mut self, delta: f64) {
         if !self.output_volume.is_available() {
             return;
         }
+        self.ignore_front_until = now_ms() + 300;
         let v = (((self.output_volume.level() + delta) * 100.0).round() / 100.0).clamp(0.0, 1.0);
         self.output_volume.set_level(v);
         if delta > 0.0 && self.output_volume.muted() {
@@ -1503,6 +1535,20 @@ impl Controller {
         self.status_title = title;
         self.status_message = message;
         self.state_dirty = true;
+    }
+
+    pub fn run_elevate_input(&mut self) {
+        if self.elevate_busy || crate::system_integration::is_elevated() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        self.elevate_busy = true;
+        self.state_dirty = true;
+        let ib = Arc::clone(&self.inbox);
+        std::thread::spawn(move || {
+            let r = driver_setup::run_elevated_autostart_blocking(&exe);
+            ib.post(Ev::ElevateDone(r.ok));
+        });
     }
 
     /// Runs the elevated helper (UAC prompt) on a worker thread; the result arrives as `Ev::SetupDone`.

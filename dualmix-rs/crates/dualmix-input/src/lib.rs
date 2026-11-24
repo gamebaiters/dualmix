@@ -6,7 +6,7 @@
 //!   steps in for the combinations Windows refused to register (already taken by another program).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dualmix_core::knob::{self, KnobAction, KnobBinding, KnobConfig, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, build_bindings};
@@ -50,10 +50,10 @@ fn pack(vk: i32, mods: HotkeyModifiers) -> i64 {
 pub type KeyHandler = Arc<dyn Fn(i32, bool, bool) -> bool + Send + Sync>;
 pub type HotkeyHandler = Arc<dyn Fn(i32) + Send + Sync>;
 
-static HOOK_HANDLER: OnceLock<Mutex<Option<(KeyHandler, Arc<AtomicBool>)>>> = OnceLock::new();
+static HOOK_HANDLER: OnceLock<RwLock<Option<(KeyHandler, Arc<AtomicBool>)>>> = OnceLock::new();
 
-fn hook_slot() -> &'static Mutex<Option<(KeyHandler, Arc<AtomicBool>)>> {
-    HOOK_HANDLER.get_or_init(|| Mutex::new(None))
+fn hook_slot() -> &'static RwLock<Option<(KeyHandler, Arc<AtomicBool>)>> {
+    HOOK_HANDLER.get_or_init(|| RwLock::new(None))
 }
 
 #[derive(Default)]
@@ -172,7 +172,7 @@ impl KeyboardHook {
         if join.is_some() {
             return;
         }
-        *hook_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::clone(&self.key_handler), Arc::clone(&self.accept_injected)));
+        *hook_slot().write().unwrap_or_else(|e| e.into_inner()) = Some((Arc::clone(&self.key_handler), Arc::clone(&self.accept_injected)));
 
         unsafe extern "system" fn ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             unsafe {
@@ -180,7 +180,7 @@ impl KeyboardHook {
                     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                     let msg = wparam.0 as u32;
                     let down = msg == 0x0100 || msg == 0x0104; // WM_KEYDOWN / WM_SYSKEYDOWN
-                    let handler = hook_slot().lock().ok().and_then(|g| g.clone());
+                    let handler = hook_slot().read().ok().and_then(|g| g.clone());
                     if let Some((h, accept)) = handler {
                         let injected = (kb.flags.0 & 0x10) != 0 && !accept.load(Ordering::Relaxed); // LLKHF_INJECTED
                         if h(kb.vkCode as i32, down, injected) {
@@ -292,7 +292,7 @@ impl KeyboardHook {
         if let Some(j) = self.join.lock().ok().and_then(|mut g| g.take()) {
             let _ = j.join();
         }
-        if let Ok(mut g) = hook_slot().lock() {
+        if let Ok(mut g) = hook_slot().write() {
             *g = None;
         }
     }
@@ -303,14 +303,18 @@ impl KeyboardHook {
 pub type Dispatch = Arc<dyn Fn(KnobAction) + Send + Sync>;
 pub type CaptureFn = Box<dyn FnOnce(i32, HotkeyModifiers) + Send>;
 
+const MAX_FAST_VKS: usize = 16;
+
 /// Decides what each key of the knob does (port of C# `KnobController`).
 pub struct KnobController {
     dispatch: Dispatch,
     config: RwLock<KnobConfig>,
     bindings: RwLock<Vec<KnobBinding>>,
+    fast_vks: [AtomicI32; MAX_FAST_VKS],
+    fast_vks_len: AtomicUsize,
+    capture_active: AtomicBool,
     swallowed_down: Mutex<HashSet<i32>>,
     keyboard: RwLock<Option<Arc<KeyboardHook>>>,
-    logged: AtomicUsize,
     last_handled: AtomicI64,
     /// When set, the next non-modifier key (with its modifiers) is reported here instead of being processed.
     capture_next: Mutex<Option<CaptureFn>>,
@@ -321,17 +325,57 @@ pub struct KnobController {
 impl KnobController {
     pub fn new(config: KnobConfig, dispatch: Dispatch) -> Arc<Self> {
         let b = build_bindings(&config);
-        Arc::new(Self {
+        let me = Arc::new(Self {
             dispatch,
             config: RwLock::new(config),
             bindings: RwLock::new(b),
+            fast_vks: std::array::from_fn(|_| AtomicI32::new(0)),
+            fast_vks_len: AtomicUsize::new(0),
+            capture_active: AtomicBool::new(false),
             swallowed_down: Mutex::new(HashSet::new()),
             keyboard: RwLock::new(None),
-            logged: AtomicUsize::new(0),
             last_handled: AtomicI64::new(0),
             capture_next: Mutex::new(None),
             key_seen: Mutex::new(None),
-        })
+        });
+        me.refresh_fast_vks();
+        me
+    }
+
+    fn refresh_fast_vks(&self) {
+        let bindings = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+        let mut uniq = [0i32; MAX_FAST_VKS];
+        let mut n = 0usize;
+        for b in bindings.iter() {
+            if b.vk != 0 && !uniq[..n].contains(&b.vk) {
+                if n < MAX_FAST_VKS {
+                    uniq[n] = b.vk;
+                    n += 1;
+                }
+            }
+        }
+        // Always observe the standard media knob keys in the live test panel when present.
+        for vk in [VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE] {
+            if !uniq[..n].contains(&vk) && n < MAX_FAST_VKS {
+                uniq[n] = vk;
+                n += 1;
+            }
+        }
+        for i in 0..MAX_FAST_VKS {
+            self.fast_vks[i].store(uniq[i], Ordering::Relaxed);
+        }
+        self.fast_vks_len.store(n, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_fast_vk(&self, vk: i32) -> bool {
+        let n = self.fast_vks_len.load(Ordering::Acquire).min(MAX_FAST_VKS);
+        for i in 0..n {
+            if self.fast_vks[i].load(Ordering::Relaxed) == vk {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn bindings(&self) -> Vec<KnobBinding> {
@@ -347,6 +391,7 @@ impl KnobController {
     }
 
     pub fn set_capture_next(&self, f: Option<CaptureFn>) {
+        self.capture_active.store(f.is_some(), Ordering::Release);
         *self.capture_next.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
 
@@ -363,6 +408,7 @@ impl KnobController {
     pub fn update_config(&self, config: KnobConfig) {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
         *self.bindings.write().unwrap_or_else(|e| e.into_inner()) = build_bindings(&config);
+        self.refresh_fast_vks();
         self.apply();
     }
 
@@ -383,64 +429,78 @@ impl KnobController {
         START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
     }
 
-    /// A registered system hot key was pressed (keyboard thread).
+    /// A registered system hot key was pressed (keyboard thread — UIPI fallback over elevated windows or injected keys).
     pub fn handle_hotkey(&self, id: i32) {
-        let b = self.bindings();
-        if id < 1 || id as usize > b.len() {
-            return;
-        }
-        let binding = b[id as usize - 1];
+        let binding = {
+            let b = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+            if id < 1 || id as usize > b.len() {
+                return;
+            }
+            b[id as usize - 1]
+        };
         self.last_handled.store(Self::now_tick(), Ordering::Relaxed);
         self.note(binding.vk, binding.mods, &dualmix_core::loc::current().pick("system hot key", "tasto di sistema").to_string());
         (self.dispatch)(binding.action);
     }
 
     /// Low-level hook (keyboard thread). Returns true to swallow the key.
+    /// Runs inside the system input chain: must stay allocation-free for unrelated keys and never block on disk I/O.
     pub fn handle_key(&self, vk: i32, down: bool, injected: bool) -> bool {
-        // Ignore synthetic input (other tools) unless the user asked for it.
+        // Ignore synthetic input (other tools) unless the user asked for it; RegisterHotKey still handles media keys.
         if injected {
             return false;
         }
-        if down && !knob::is_modifier_key(vk) {
+        if self.capture_active.load(Ordering::Acquire) && down && !knob::is_modifier_key(vk) {
             let cap = self.capture_next.lock().ok().and_then(|mut g| g.take());
             if let Some(cap) = cap {
+                self.capture_active.store(false, Ordering::Release);
                 if let Ok(mut s) = self.swallowed_down.lock() {
                     s.insert(vk);
                 }
                 cap(vk, KeyboardHook::current_modifiers());
                 return true;
             }
+            self.capture_active.store(false, Ordering::Release);
         }
         // A key whose "down" we swallowed must have its "up" swallowed as well.
         if !down {
+            if !self.is_fast_vk(vk) && !self.capture_active.load(Ordering::Acquire) {
+                return false;
+            }
             return self.swallowed_down.lock().map(|mut s| s.remove(&vk)).unwrap_or(false);
         }
-        let bindings = self.bindings();
-        let knob_key = matches!(vk, VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE);
-        let mods = if knob_key || !bindings.is_empty() { KeyboardHook::current_modifiers() } else { HotkeyModifiers::NONE };
-        let Some(m) = bindings.iter().find(|b| b.vk == vk && b.mods == mods).copied() else {
-            if knob_key {
+        // Fast-path exit for normal game/typing keys: no mutex, no GetAsyncKeyState, no lock contention.
+        if !self.is_fast_vk(vk) {
+            return false;
+        }
+        let mods = KeyboardHook::current_modifiers();
+        let matched = {
+            let bindings = self.bindings.read().unwrap_or_else(|e| e.into_inner());
+            bindings.iter().find(|b| b.vk == vk && b.mods == mods).copied()
+        };
+        let Some(m) = matched else {
+            if matches!(vk, VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE) {
                 self.note(vk, mods, &dualmix_core::loc::get("Knob.Key.LeftToWin"));
             }
             return false;
         };
-        // Windows delivers it to us as a hot key a moment later: nothing to do here.
-        if let Some(k) = self.keyboard.read().ok().and_then(|g| g.clone()) {
-            if k.is_hotkey_active(vk, mods) {
-                return false;
-            }
+        // Handle directly inside the low-level hook and swallow the key so Windows never shows its flyout,
+        // games don't consume it, and RegisterHotKey does not fire a duplicate event.
+        // RegisterHotKey stays registered as an automatic UIPI fallback when DualMix is not elevated over admin apps.
+        let newly_pressed = self.swallowed_down.lock().map(|mut s| s.insert(vk)).unwrap_or(true);
+        if m.no_repeat && !newly_pressed {
+            return true;
         }
-        // Not registered (taken by another program, or no keyboard thread): handle it from the hook.
         self.last_handled.store(Self::now_tick(), Ordering::Relaxed);
         self.note(vk, mods, &dualmix_core::loc::get("Knob.Key.Hooked"));
-        if let Ok(mut s) = self.swallowed_down.lock() {
-            s.insert(vk);
-        }
         (self.dispatch)(m.action);
         true
     }
 
     fn note(&self, vk: i32, mods: HotkeyModifiers, how: &str) {
+        let Some(f) = self.key_seen.lock().ok().and_then(|g| g.clone()) else {
+            return;
+        };
         use dualmix_core::loc::get;
         let mut what = match vk {
             VK_VOLUME_UP => get("Knob.Key.VolUp"),
@@ -451,13 +511,7 @@ impl KnobController {
         if mods != HotkeyModifiers::NONE {
             what = format!("{} + {what}", knob::chord_name(0, mods));
         }
-        // The first events of every run go to the log: they show how the keyboard really reaches DualMix.
-        if self.logged.fetch_add(1, Ordering::Relaxed) < 12 {
-            log::info(format!("Key: {what} ({how})"));
-        }
-        if let Some(f) = self.key_seen.lock().ok().and_then(|g| g.clone()) {
-            f(format!("{what} · {how}"));
-        }
+        f(format!("{what} · {how}"));
     }
 }
 
@@ -474,12 +528,19 @@ mod tests {
         let g2 = Arc::clone(&got);
         let k = KnobController::new(KnobConfig::from_settings(&s), Arc::new(move |a| g2.lock().unwrap().push(a)));
         assert!(k.bindings().iter().any(|b| b.vk == VK_VOLUME_UP && b.mods == HotkeyModifiers::NONE));
-        // No keyboard thread: the hook handles the binding itself.
         assert!(k.handle_key(VK_VOLUME_UP, true, false));
         assert!(k.handle_key(VK_VOLUME_UP, false, false));
         assert_eq!(got.lock().unwrap().len(), 1);
         assert!(!k.handle_key(VK_VOLUME_UP, true, true)); // injected ignored
         k.handle_hotkey(1);
         assert_eq!(got.lock().unwrap().len(), 2);
+
+        // Master Volume also intercepts at low level and suppresses auto-repeat on Mute
+        s.knob_target = KnobTarget::Volume;
+        k.update_config(KnobConfig::from_settings(&s));
+        assert!(k.handle_key(VK_VOLUME_MUTE, true, false));
+        assert!(k.handle_key(VK_VOLUME_MUTE, true, false)); // auto-repeat swallowed without extra dispatch
+        assert!(k.handle_key(VK_VOLUME_MUTE, false, false));
+        assert_eq!(got.lock().unwrap().len(), 3);
     }
 }
