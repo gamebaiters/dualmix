@@ -1,7 +1,7 @@
 {
   "product": "DualMix",
-  "version": "2.4.2",
-  "url": "https://github.com/gamebaiters/dualmix/releases/download/v2.4.2/DualMix-2.4.2-win-x64.zip",
-  "sha256": "7e761344d474a733ca171c8335a43a2fe54d45a21d259958118817e783d813a0",
-  "notes": "Low-level knob & custom OSD always active (incl. Master Volume), reliable double-press and full support above fullscreen games & elevated admin apps"
+  "version": "2.4.3",
+  "url": "https://github.com/gamebaiters/dualmix/releases/download/v2.4.3/DualMix-2.4.3-win-x64.zip",
+  "sha256": "6b4d4dba18e76172c2ae1dd21a56eb38122120aea19ecb47b80403610345cbbf",
+  "notes": "DualMix 2.4.3: never touch the per-app route of TeamSpeak 3, settle before routing, activate virtual devices only with a stable router"
 }
