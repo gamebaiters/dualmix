@@ -172,6 +172,10 @@ pub struct Controller {
     meters_enabled: bool,
     save_due: Option<Instant>,
     virtual_active: bool,
+    /// Windows defaults and per-app routes are applied only once the router has run stably.
+    virtual_applied: bool,
+    virtual_logged: bool,
+    router_running_since: Option<i64>,
     dual: bool,
     last_press_at: i64,
     undo_press: Option<UndoPress>,
@@ -320,6 +324,9 @@ impl Controller {
             meters_enabled: false,
             save_due: None,
             virtual_active: false,
+            virtual_applied: false,
+            virtual_logged: false,
+            router_running_since: None,
             dual: false,
             last_press_at: 0,
             undo_press: None,
@@ -1457,6 +1464,18 @@ impl Controller {
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
         }
+        let stable = self.router.state() == RouterState::Running && self.router_running_since.is_some_and(|t| now_ms() - t >= 2000);
+        if self.dry_run || self.virtual_applied || stable {
+            self.finalize_virtual(was_active);
+        } else {
+            // Router not running (yet): leave Windows defaults and app routes alone; tick() finishes the activation.
+            self.push_params();
+        }
+    }
+
+    /// Applies Windows defaults and per-app routing; only called with a router that is running stably.
+    fn finalize_virtual(&mut self, was_active: bool) {
+        self.virtual_applied = true;
         if !self.dry_run {
             if self.settings.set_windows_defaults {
                 self.apply_windows_defaults();
@@ -1468,7 +1487,8 @@ impl Controller {
             }
         }
         self.push_params();
-        if !was_active {
+        if !was_active || !self.virtual_logged {
+            self.virtual_logged = true;
             log::info(format!(
                 "Virtual devices active ({}) → {}",
                 if self.game_via_bus() { "Game + Chat" } else { "Chat; Game direct" },
@@ -1480,6 +1500,8 @@ impl Controller {
     fn deactivate_virtual(&mut self) {
         let was_active = self.virtual_active;
         self.virtual_active = false;
+        self.virtual_applied = false;
+        self.virtual_logged = false;
         self.dual = false;
         self.game_amp = math::taper(self.settings.game_volume);
         self.chat_amp = math::taper(self.settings.chat_volume);
@@ -1498,6 +1520,7 @@ impl Controller {
     }
 
     fn start_router(&mut self) {
+        self.router_running_since = None;
         self.router.set_gains(self.gains());
         let mut p = LatencyProfile::for_mode(self.settings.latency);
         p.extra_queue_ms = self.settings.learned_queue_ms.clamp(0.0, 40.0);
@@ -1691,7 +1714,7 @@ impl Controller {
             gains: self.gains(),
             rules: Arc::clone(&self.rules),
             rules_gen: self.rules_gen,
-            route_devices: self.virtual_active && s.route_apps_to_devices && !self.dry_run && !self.shutdown,
+            route_devices: self.virtual_active && self.virtual_applied && s.route_apps_to_devices && !self.dry_run && !self.shutdown,
             game_route_id: if via_bus && !game_is_default { s.game_device_id.clone() } else { None },
             chat_route_id: if self.virtual_active { s.chat_device_id.clone() } else { None },
             direct_route_id: if game_is_default { s.output_device_id.clone() } else { None },
@@ -1772,7 +1795,7 @@ impl Controller {
         // Someone moved the Windows defaults (e.g. a headset was plugged in): the output must stay where it is.
         if self.defaults_drifted && !self.setup_busy {
             self.defaults_drifted = false;
-            if self.virtual_active && self.settings.set_windows_defaults {
+            if self.virtual_active && self.virtual_applied && self.settings.set_windows_defaults {
                 self.apply_windows_defaults();
             }
         }
@@ -1780,6 +1803,14 @@ impl Controller {
         // Router supervision
         if self.virtual_active && !self.setup_busy {
             let st = self.router.state();
+            if st == RouterState::Running {
+                self.router_running_since.get_or_insert(now);
+            } else {
+                self.router_running_since = None;
+            }
+            if !self.virtual_applied && st == RouterState::Running && self.router_running_since.is_some_and(|t| now - t >= 2000) {
+                self.finalize_virtual(false);
+            }
             let hung = st == RouterState::Starting && now - self.router.started_at() > 6000;
             if st == RouterState::Error || hung || (!self.router.is_running() && st != RouterState::Starting) {
                 self.router_failures += 1;

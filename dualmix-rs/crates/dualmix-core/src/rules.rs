@@ -17,6 +17,15 @@ pub const CHAT_PROCESSES: &[&str] = &[
     "revolt", "webex", "ciscowebexstart", "jitsi meet",
 ];
 
+/// Processes whose per-app audio route DualMix must never set, change or clear: changing the persisted default
+/// endpoint of a running TeamSpeak 3 client (or while it opens its first stream) makes its audio engine stall.
+pub const NEVER_ROUTE_PROCESSES: &[&str] = &["ts3client_win64", "ts3client_win32"];
+
+pub fn is_never_routed(process_name: &str) -> bool {
+    let norm = normalize_process(process_name).to_ascii_lowercase();
+    NEVER_ROUTE_PROCESSES.iter().any(|&p| p == norm)
+}
+
 /// Trims whitespace and strips a trailing `.exe` (case-insensitive), matching C# `AppCatalog.Normalize`.
 pub fn normalize_process(name: &str) -> String {
     let trimmed = name.trim();

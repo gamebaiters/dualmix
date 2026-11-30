@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use dualmix_core::log;
 use dualmix_core::math::ChannelGains;
-use dualmix_core::rules::{RuleSet, SYSTEM_SOUNDS_KEY};
+use dualmix_core::rules::{is_never_routed, RuleSet, SYSTEM_SOUNDS_KEY};
 use dualmix_core::settings::Channel;
 use serde::Serialize;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -35,6 +35,8 @@ use crate::{app_routing, devices, process_info};
 
 const RESCAN_INTERVAL_MS: i64 = 3000;
 const VERIFY_INTERVAL_MS: i64 = 1000;
+/// A new process is routed only after its audio session has existed this long.
+const ROUTE_SETTLE_MS: i64 = 2500;
 
 /// Parameters the session engine works with (immutable, swapped atomically).
 #[derive(Clone, Debug)]
@@ -296,6 +298,7 @@ struct Inner {
     learned: HashMap<String, f64>,
     routed_pids: HashMap<u32, String>,
     routed_keys: HashSet<String>,
+    first_seen: HashMap<u32, i64>,
     own_pid: u32,
     enumerator: Option<IMMDeviceEnumerator>,
     applied_gen: u64,
@@ -317,6 +320,7 @@ fn run(sh: Arc<Shared>) {
         learned: HashMap::new(),
         routed_pids: HashMap::new(),
         routed_keys: HashSet::new(),
+        first_seen: HashMap::new(),
         own_pid: std::process::id(),
         enumerator: None,
         applied_gen: 0,
@@ -432,16 +436,22 @@ impl Inner {
         for k in extra {
             keys.insert(k.to_lowercase());
         }
+        // Never-route apps (TeamSpeak 3) are left exactly as they are: touching a running client stalls its audio.
+        let never_pids: HashSet<u32> = self.tracked.values().filter(|t| is_never_routed(&t.key)).map(|t| t.pid).collect();
+        keys.retain(|k| !is_never_routed(k));
         let mut done = HashSet::new();
+        let mut changed: Vec<String> = Vec::new();
         for (pid, dev) in &self.routed_pids {
-            if !dev.is_empty() && done.insert(*pid) {
-                app_routing::set_app_device(*pid, None);
+            if !dev.is_empty() && !never_pids.contains(pid) && done.insert(*pid) {
+                let ok = app_routing::set_app_device(*pid, None);
+                changed.push(format!("{pid}:{}", if ok { "ok" } else { "fail" }));
             }
         }
         for key in &keys {
             for pid in process_info::pids_by_name(key) {
-                if done.insert(pid) {
-                    app_routing::set_app_device(pid, None);
+                if !never_pids.contains(&pid) && done.insert(pid) {
+                    let ok = app_routing::set_app_device(pid, None);
+                    changed.push(format!("{pid}:{}", if ok { "ok" } else { "fail" }));
                 }
             }
         }
@@ -450,7 +460,8 @@ impl Inner {
         self.route_blocked_gen = self.shared.params().1;
         let mut list: Vec<_> = keys.into_iter().collect();
         list.sort();
-        log::info(format!("Unrouted {} processes ({})", done.len(), list.join(", ")));
+        changed.sort();
+        log::info(format!("Unrouted {} processes ({}) pids [{}]", done.len(), list.join(", "), changed.join(", ")));
     }
 
     // -------------------------------------------------------------------------------------- scan
@@ -695,8 +706,16 @@ impl Inner {
     fn route(&mut self, p: &SessionParams) {
         let mut handled = HashSet::new();
         let list: Vec<(u32, String, bool)> = self.tracked.values().map(|t| (t.pid, t.key.clone(), t.is_system)).collect();
+        let now = tick_ms();
+        let live: HashSet<u32> = list.iter().map(|(pid, _, _)| *pid).collect();
+        self.first_seen.retain(|pid, _| live.contains(pid));
         for (pid, key, is_system) in list {
-            if is_system || pid == 0 || !handled.insert(pid) {
+            if is_system || pid == 0 || is_never_routed(&key) || !handled.insert(pid) {
+                continue;
+            }
+            // Wait until the app's audio session is stable before touching its route (it may still be opening its stream).
+            let first = *self.first_seen.entry(pid).or_insert(now);
+            if now - first < ROUTE_SETTLE_MS {
                 continue;
             }
             let channel = p.rules.resolve(&key, false);
@@ -717,6 +736,12 @@ impl Inner {
                 continue;
             };
             if routed_to.as_deref() == Some(target.as_str()) {
+                continue;
+            }
+            // Every session of the process already plays on the target: nothing to change.
+            let mut sessions = self.tracked.values().filter(|t| t.pid == pid).peekable();
+            if sessions.peek().is_some() && sessions.all(|t| t.device_id.eq_ignore_ascii_case(&target)) {
+                self.routed_pids.insert(pid, target);
                 continue;
             }
             let Some(current) = app_routing::get_app_device(pid) else { continue }; // API unavailable
